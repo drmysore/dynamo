@@ -279,6 +279,18 @@ impl Manager {
         Self::new(KeyValueStoreEnum::File(FileStore::new(cancel_token, root)))
     }
 
+    /// Construct a file-backed KV store whose lost-lease detection initiates a
+    /// phased [`Runtime::shutdown`], matching the etcd lease-loss contract.
+    pub fn file_with_runtime<P: Into<PathBuf>>(runtime: crate::Runtime, root: P) -> Self {
+        let cancel_token = runtime.primary_token();
+        let on_lease_lost = Arc::new(move || runtime.shutdown());
+        Self::new(KeyValueStoreEnum::File(FileStore::with_lease_lost_handler(
+            cancel_token,
+            root,
+            on_lease_lost,
+        )))
+    }
+
     fn new(s: KeyValueStoreEnum) -> Manager {
         Manager(Arc::new(s))
     }

@@ -9,8 +9,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use std::{collections::HashMap, pin::Pin};
 
 use anyhow::Context as _;
@@ -36,6 +35,21 @@ const TEMP_FILE_CREATE_ATTEMPTS: usize = 16;
 const MUTATION_LOCK_ATTEMPTS: usize = 100;
 const MUTATION_LOCK_RETRY_DELAY: Duration = Duration::from_millis(10);
 
+type LeaseLostHandler = Arc<dyn Fn() + Send + Sync>;
+
+/// Returns `true` when the expiry thread slept significantly longer than its
+/// intended `keep_alive_interval` (for example after a host suspend/resume or
+/// process freeze). Checks both monotonic and wall clocks because Linux
+/// `CLOCK_MONOTONIC` pauses during S3 suspend while `SystemTime` advances.
+fn sleep_overslept(
+    monotonic_elapsed: Duration,
+    wall_elapsed: Option<Duration>,
+    keep_alive_interval: Duration,
+) -> bool {
+    let threshold = keep_alive_interval.saturating_mul(2);
+    monotonic_elapsed >= threshold || wall_elapsed.is_some_and(|wall| wall >= threshold)
+}
+
 /// Treat as a singleton
 #[derive(Clone)]
 pub struct FileStore {
@@ -45,15 +59,36 @@ pub struct FileStore {
     /// Directories we may have created files in, for shutdown cleanup and keep-alive.
     /// Arc so that we only ever have one map here after clone.
     active_dirs: Arc<Mutex<HashMap<PathBuf, Directory>>>,
+    /// Optional shutdown callback invoked when an owned key disappears externally
+    /// (matching etcd's lost-lease shutdown contract). Falls back to cancelling
+    /// `cancel_token` when unset.
+    on_lease_lost: Option<LeaseLostHandler>,
 }
 
 impl FileStore {
     pub(super) fn new<P: Into<PathBuf>>(cancel_token: CancellationToken, root_dir: P) -> Self {
+        Self::new_inner(cancel_token, root_dir, None)
+    }
+
+    pub(super) fn with_lease_lost_handler<P: Into<PathBuf>>(
+        cancel_token: CancellationToken,
+        root_dir: P,
+        on_lease_lost: LeaseLostHandler,
+    ) -> Self {
+        Self::new_inner(cancel_token, root_dir, Some(on_lease_lost))
+    }
+
+    fn new_inner<P: Into<PathBuf>>(
+        cancel_token: CancellationToken,
+        root_dir: P,
+        on_lease_lost: Option<LeaseLostHandler>,
+    ) -> Self {
         let fs = FileStore {
             cancel_token,
             root: root_dir.into(),
             connection_id: rand::random::<u64>(),
             active_dirs: Arc::new(Mutex::new(HashMap::new())),
+            on_lease_lost,
         };
         let c = fs.clone();
         thread::spawn(move || c.expiry_thread());
@@ -62,8 +97,9 @@ impl FileStore {
 
     /// Keep our files alive and delete expired keys.
     ///
-    /// Does not return until cancellation token cancelled. On shutdown the process will
-    /// often exit before we detect cancellation. That's fine.
+    /// Does not return until cancellation token cancelled or an owned key's
+    /// lease is lost. On shutdown the process will often exit before we detect
+    /// cancellation. That's fine.
     /// We run this in a real thread so it doesn't get delayed by tokio runtime under heavy load.
     fn expiry_thread(&self) {
         loop {
@@ -75,16 +111,64 @@ impl FileStore {
                 break;
             }
 
+            let monotonic_before = Instant::now();
+            let wall_before = SystemTime::now();
             thread::sleep(keep_alive_interval);
+            let monotonic_elapsed = monotonic_before.elapsed();
+            let wall_elapsed = SystemTime::now().duration_since(wall_before).ok();
 
             if self.cancel_token.is_cancelled() {
                 break;
             }
 
-            self.keep_alive();
-            if let Err(err) = self.delete_expired_files() {
-                tracing::error!(error = %err, "FileStore delete_expired_files");
+            if !self.run_expiry_tick(monotonic_elapsed, wall_elapsed, keep_alive_interval) {
+                break;
             }
+        }
+    }
+
+    /// Execute one keep-alive and optional expired-file cleanup pass.
+    ///
+    /// Returns `false` if an owned key disappeared externally and lease-loss
+    /// shutdown was triggered (signalling the expiry loop to stop).
+    fn run_expiry_tick(
+        &self,
+        monotonic_elapsed: Duration,
+        wall_elapsed: Option<Duration>,
+        keep_alive_interval: Duration,
+    ) -> bool {
+        if let Some(lost_path) = self.keep_alive() {
+            if !self.cancel_token.is_cancelled() {
+                self.trigger_lease_lost(&lost_path);
+            }
+            return false;
+        }
+
+        if sleep_overslept(monotonic_elapsed, wall_elapsed, keep_alive_interval) {
+            tracing::warn!(
+                ?monotonic_elapsed,
+                ?wall_elapsed,
+                ?keep_alive_interval,
+                "FileStore expiry thread overslept; skipping expired-file cleanup pass to let peers refresh"
+            );
+            return true;
+        }
+
+        if let Err(err) = self.delete_expired_files() {
+            tracing::error!(error = %err, "FileStore delete_expired_files");
+        }
+        true
+    }
+
+    fn trigger_lease_lost(&self, lost_path: &Path) {
+        tracing::error!(
+            path = %lost_path.display(),
+            "FileStore lease lost: owned discovery key expired or was removed externally; initiating shutdown"
+        );
+        if let Some(on_lease_lost) = &self.on_lease_lost {
+            on_lease_lost();
+        } else {
+            self.cancel_token.cancel();
         }
     }
 
@@ -99,11 +183,16 @@ impl FileStore {
         ttl
     }
 
-    fn keep_alive(&self) {
+    /// Refresh mtime on all owned files. Returns the first owned path that was
+    /// removed externally (indicating lease loss), if any.
+    fn keep_alive(&self) -> Option<PathBuf> {
         let active_dirs = self.active_dirs.lock().clone();
         for (_, dir) in active_dirs {
-            dir.keep_alive();
+            if let Some(lost_path) = dir.keep_alive() {
+                return Some(lost_path);
+            }
         }
+        None
     }
 
     fn delete_expired_files(&self) -> anyhow::Result<()> {
@@ -240,12 +329,32 @@ impl Directory {
         }
     }
 
-    /// touch the files we own so they don't get deleted by a different FileStore
-    fn keep_alive(&self) {
+    /// Touch the files we own so they don't get deleted by a different FileStore.
+    ///
+    /// Returns the first owned path that disappeared externally while still owned
+    /// (indicating our registration expired), or `None` if all owned files are
+    /// still present or were voluntarily deleted by this store.
+    fn keep_alive(&self) -> Option<PathBuf> {
         let owned_files = self.owned_files.lock().clone();
         for path in owned_files {
             let file = match OpenOptions::new().write(true).open(&path) {
                 Ok(f) => f,
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    // Re-check under the ownership lock: voluntary `delete()` /
+                    // `delete_owned_files()` removes the path from `owned_files`
+                    // before unlinking, and `insert()` renames the file into place
+                    // before inserting into `owned_files`.
+                    let owned = self.owned_files.lock();
+                    if owned.contains(&path) && !path.exists() {
+                        tracing::error!(
+                            path = %path.display(),
+                            error = %err,
+                            "FileStore::keep_alive failed opening owned file"
+                        );
+                        return Some(path);
+                    }
+                    continue;
+                }
                 Err(err) => {
                     tracing::error!(path = %path.display(), error = %err, "FileStore::keep_alive failed opening owned file");
                     continue;
@@ -257,6 +366,7 @@ impl Directory {
             }
             tracing::trace!("FileStore keep_alive set {}", path.display());
         }
+        None
     }
 
     /// Remove any files not touched for longer than TTL.
@@ -1067,5 +1177,202 @@ mod tests {
             observed_values.into_iter().next().unwrap(),
             created_values.pop().unwrap()
         );
+    }
+
+    #[test]
+    fn sleep_overslept_detects_monotonic_and_wall_clock_jumps() {
+        let interval = Duration::from_secs(3);
+
+        // Normal wakeup (with minor scheduling jitter) is not an oversleep.
+        assert!(!super::sleep_overslept(
+            Duration::from_millis(3100),
+            Some(Duration::from_millis(3100)),
+            interval,
+        ));
+        // Backward wall-clock adjustment (e.g. NTP step) does not falsely trigger.
+        assert!(!super::sleep_overslept(
+            Duration::from_secs(3),
+            None,
+            interval,
+        ));
+        // Monotonic oversleep (e.g. SIGSTOP or heavy CPU stall) triggers.
+        assert!(super::sleep_overslept(
+            Duration::from_secs(6),
+            Some(Duration::from_secs(6)),
+            interval,
+        ));
+        // Wall-clock jump while monotonic paused (e.g. Linux S3 suspend) triggers.
+        assert!(super::sleep_overslept(
+            Duration::from_secs(3),
+            Some(Duration::from_secs(15)),
+            interval,
+        ));
+    }
+
+    #[tokio::test]
+    async fn two_filestores_expired_owned_key_triggers_lease_loss_shutdown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::SystemTime;
+
+        let t = tempfile::tempdir().unwrap();
+        let owner_cancel = CancellationToken::new();
+        let peer_cancel = CancellationToken::new();
+        let lease_lost = Arc::new(AtomicBool::new(false));
+        let lease_lost_flag = lease_lost.clone();
+
+        let owner_store = FileStore::with_lease_lost_handler(
+            owner_cancel.clone(),
+            t.path(),
+            Arc::new(move || {
+                lease_lost_flag.store(true, Ordering::SeqCst);
+            }),
+        );
+        let peer_store = FileStore::new(peer_cancel.clone(), t.path());
+
+        let ttl = Duration::from_secs(1);
+        let owner_bucket = owner_store
+            .get_or_create_bucket("v1/workers", Some(ttl))
+            .await
+            .unwrap();
+        let peer_bucket = peer_store
+            .get_or_create_bucket("v1/workers", Some(ttl))
+            .await
+            .unwrap();
+
+        let key = Key::new("worker-1".to_string());
+        owner_bucket.insert(&key, "alive".into(), 0).await.unwrap();
+
+        // Simulate the owner stalling past TTL so the peer expires its key.
+        let owned_path = owner_bucket.p.join(key.url_safe().as_ref());
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&owned_path)
+            .unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(5))
+            .unwrap();
+        peer_bucket.delete_expired_files().unwrap();
+        assert!(!owned_path.exists());
+
+        // When the owner wakes up and runs keep_alive, it must detect lease loss
+        // and invoke the shutdown handler instead of staying alive as a zombie.
+        let keep_running = owner_store.run_expiry_tick(ttl, Some(ttl), ttl);
+        assert!(!keep_running);
+        assert!(lease_lost.load(Ordering::SeqCst));
+
+        // Without a custom handler, FileStore falls back to cancelling its token.
+        let fallback_cancel = CancellationToken::new();
+        let fallback_store = FileStore::new(fallback_cancel.clone(), t.path());
+        let fallback_bucket = fallback_store
+            .get_or_create_bucket("v1/workers", Some(ttl))
+            .await
+            .unwrap();
+        let key2 = Key::new("worker-2".to_string());
+        fallback_bucket
+            .insert(&key2, "alive".into(), 0)
+            .await
+            .unwrap();
+        fs::remove_file(fallback_bucket.p.join(key2.url_safe().as_ref())).unwrap();
+        assert!(!fallback_store.run_expiry_tick(ttl, Some(ttl), ttl));
+        assert!(fallback_cancel.is_cancelled());
+
+        owner_cancel.cancel();
+        peer_cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn overslept_expiry_tick_refreshes_owned_files_without_deleting_stale_peers() {
+        use std::time::SystemTime;
+
+        let t = tempfile::tempdir().unwrap();
+        let cancel_a = CancellationToken::new();
+        let cancel_b = CancellationToken::new();
+        let store_a = FileStore::new(cancel_a.clone(), t.path());
+        let store_b = FileStore::new(cancel_b.clone(), t.path());
+
+        let ttl = Duration::from_secs(10);
+        let bucket_a = store_a
+            .get_or_create_bucket("v1/workers", Some(ttl))
+            .await
+            .unwrap();
+        let bucket_b = store_b
+            .get_or_create_bucket("v1/workers", Some(ttl))
+            .await
+            .unwrap();
+
+        let key_a = Key::new("worker-a".to_string());
+        let key_b = Key::new("worker-b".to_string());
+        bucket_a.insert(&key_a, "a".into(), 0).await.unwrap();
+        bucket_b.insert(&key_b, "b".into(), 0).await.unwrap();
+
+        // Simulate a 15-second host freeze: both files now appear older than the 10s TTL.
+        let stale_time = SystemTime::now() - Duration::from_secs(15);
+        let path_a = bucket_a.p.join(key_a.url_safe().as_ref());
+        let path_b = bucket_b.p.join(key_b.url_safe().as_ref());
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path_a)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path_b)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+
+        // Store A wakes first after an oversleep: it must refresh its own file and
+        // skip deleting expired files so Store B is not evicted before it wakes.
+        let interval = ttl / 3;
+        assert!(store_a.run_expiry_tick(
+            Duration::from_secs(15),
+            Some(Duration::from_secs(15)),
+            interval,
+        ));
+        assert!(path_a.exists());
+        assert!(
+            path_b.exists(),
+            "overslept peer must not delete another live peer's file before it can refresh"
+        );
+        assert!(
+            fs::metadata(&path_a).unwrap().modified().unwrap() > stale_time,
+            "waking peer should refresh its own file mtime"
+        );
+
+        // Store B wakes right after and refreshes its own file too.
+        assert!(store_b.run_expiry_tick(
+            Duration::from_secs(15),
+            Some(Duration::from_secs(15)),
+            interval,
+        ));
+        assert!(path_a.exists());
+        assert!(path_b.exists());
+        assert!(!cancel_a.is_cancelled());
+        assert!(!cancel_b.is_cancelled());
+
+        cancel_a.cancel();
+        cancel_b.cancel();
+    }
+
+    #[tokio::test]
+    async fn voluntary_delete_does_not_trigger_lease_loss() {
+        let t = tempfile::tempdir().unwrap();
+        let cancel_token = CancellationToken::new();
+        let store = FileStore::new(cancel_token.clone(), t.path());
+        let ttl = Duration::from_secs(10);
+        let bucket = store
+            .get_or_create_bucket("v1/workers", Some(ttl))
+            .await
+            .unwrap();
+
+        let key = Key::new("worker-voluntary".to_string());
+        bucket.insert(&key, "alive".into(), 0).await.unwrap();
+        bucket.delete(&key).await.unwrap();
+
+        let interval = ttl / 3;
+        assert!(store.run_expiry_tick(interval, Some(interval), interval));
+        assert!(!cancel_token.is_cancelled());
+
+        cancel_token.cancel();
     }
 }
