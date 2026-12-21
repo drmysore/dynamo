@@ -1387,9 +1387,7 @@ fn setup_logging() -> Result<(), Box<dyn std::error::Error>> {
                 "/v1/logs",
             );
 
-            let resource = opentelemetry_sdk::Resource::builder_empty()
-                .with_service_name(service_name.clone())
-                .build();
+            let resource = build_otel_resource(service_name.clone());
 
             let mut tracer_provider_builder =
                 opentelemetry_sdk::trace::SdkTracerProvider::builder()
@@ -1444,11 +1442,7 @@ fn setup_logging() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             // No export - traces generated locally only (for logging/trace IDs)
             let mut provider_builder = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-                .with_resource(
-                    opentelemetry_sdk::Resource::builder_empty()
-                        .with_service_name(service_name.clone())
-                        .build(),
-                );
+                .with_resource(build_otel_resource(service_name.clone()));
             if let Some(sample_ratio) = sample_ratio {
                 provider_builder = provider_builder.with_sampler(Sampler::ParentBased(Box::new(
                     Sampler::TraceIdRatioBased(sample_ratio),
@@ -1501,6 +1495,19 @@ fn setup_logging() -> Result<(), Box<dyn std::error::Error>> {
     log_signals_disabled_over_legacy_switch();
 
     Ok(())
+}
+
+/// Build the OpenTelemetry resource for traces and logs.
+///
+/// Uses the SDK's default detectors so `OTEL_RESOURCE_ATTRIBUTES` and standard
+/// `telemetry.sdk.*` attributes are attached, then applies `service_name` last
+/// so `OTEL_SERVICE_NAME` (or Dynamo's default `"dynamo"`) takes precedence
+/// over any `service.name` entry in `OTEL_RESOURCE_ATTRIBUTES`, matching the
+/// OTLP metrics exporter.
+fn build_otel_resource(service_name: String) -> opentelemetry_sdk::Resource {
+    opentelemetry_sdk::Resource::builder()
+        .with_service_name(service_name)
+        .build()
 }
 
 /// Console (stderr) fmt layer whose event format is selected by
@@ -3284,6 +3291,101 @@ pub mod tests {
                 let md = otlp_metadata_for(env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_HEADERS);
                 assert!(md.get("generic").is_none(), "generic should not be merged");
                 assert_eq!(md.get("specific").map(|v| v.to_str().unwrap()), Some("2"));
+            },
+        );
+    }
+
+    #[test]
+    fn otel_resource_applies_env_attributes_and_preserves_service_name_precedence() {
+        use opentelemetry::Key;
+
+        // With OTEL_RESOURCE_ATTRIBUTES set, custom attributes are attached and
+        // Dynamo's resolved service_name overrides any service.name entry in
+        // OTEL_RESOURCE_ATTRIBUTES, matching the OTLP metrics exporter.
+        temp_env::with_vars(
+            [
+                (
+                    env_logging::otlp::OTEL_RESOURCE_ATTRIBUTES,
+                    Some(
+                        "k8s.cluster.name=prod-a,deployment.environment.name=prod,service.name=ignored",
+                    ),
+                ),
+                (
+                    env_logging::otlp::OTEL_SERVICE_NAME,
+                    Some("dynamo-frontend"),
+                ),
+            ],
+            || {
+                let resource = build_otel_resource(get_service_name());
+                assert_eq!(
+                    resource
+                        .get(&Key::new("k8s.cluster.name"))
+                        .map(|v| v.to_string()),
+                    Some("prod-a".to_string())
+                );
+                assert_eq!(
+                    resource
+                        .get(&Key::new("deployment.environment.name"))
+                        .map(|v| v.to_string()),
+                    Some("prod".to_string())
+                );
+                assert_eq!(
+                    resource
+                        .get(&Key::new("service.name"))
+                        .map(|v| v.to_string()),
+                    Some("dynamo-frontend".to_string())
+                );
+                assert!(
+                    resource.get(&Key::new("telemetry.sdk.name")).is_some(),
+                    "standard SDK telemetry attributes should be included"
+                );
+            },
+        );
+
+        // When OTEL_SERVICE_NAME is unset, Dynamo's default service name still
+        // takes precedence over service.name in OTEL_RESOURCE_ATTRIBUTES.
+        temp_env::with_vars(
+            [
+                (
+                    env_logging::otlp::OTEL_RESOURCE_ATTRIBUTES,
+                    Some("k8s.cluster.name=prod-b,service.name=from-attrs"),
+                ),
+                (env_logging::otlp::OTEL_SERVICE_NAME, None),
+            ],
+            || {
+                let resource = build_otel_resource(get_service_name());
+                assert_eq!(
+                    resource
+                        .get(&Key::new("k8s.cluster.name"))
+                        .map(|v| v.to_string()),
+                    Some("prod-b".to_string())
+                );
+                assert_eq!(
+                    resource
+                        .get(&Key::new("service.name"))
+                        .map(|v| v.to_string()),
+                    Some("dynamo".to_string())
+                );
+            },
+        );
+
+        // When OTEL_RESOURCE_ATTRIBUTES is unset, service.name and standard SDK
+        // attributes are present without custom attributes.
+        temp_env::with_vars(
+            [
+                (env_logging::otlp::OTEL_RESOURCE_ATTRIBUTES, None::<&str>),
+                (env_logging::otlp::OTEL_SERVICE_NAME, None),
+            ],
+            || {
+                let resource = build_otel_resource(get_service_name());
+                assert_eq!(
+                    resource
+                        .get(&Key::new("service.name"))
+                        .map(|v| v.to_string()),
+                    Some("dynamo".to_string())
+                );
+                assert!(resource.get(&Key::new("k8s.cluster.name")).is_none());
+                assert!(resource.get(&Key::new("telemetry.sdk.name")).is_some());
             },
         );
     }

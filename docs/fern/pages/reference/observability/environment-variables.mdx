@@ -194,6 +194,10 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   Service name attached to exported telemetry. Use a per-component value such as `dynamo-frontend` to distinguish services.
 </ParamField>
 
+<ParamField path="OTEL_RESOURCE_ATTRIBUTES" type="string">
+  Comma-separated `key=value` OpenTelemetry resource attributes (for example, `k8s.cluster.name=prod-a,deployment.environment.name=prod`) attached to exported traces, logs, and metrics. `OTEL_SERVICE_NAME` (or Dynamo's default `dynamo` when unset) takes precedence over a `service.name` entry in `OTEL_RESOURCE_ATTRIBUTES`.
+</ParamField>
+
 ## Logging
 
 <ParamField path="DYN_LOGGING_CONSOLE_FORMAT" type="string" default="readable">
