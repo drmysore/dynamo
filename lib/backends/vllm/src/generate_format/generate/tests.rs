@@ -1104,3 +1104,45 @@ fn generate_response_reports_the_backend_usage() {
 
     assert_eq!(response.usage, Some(usage));
 }
+
+#[test]
+fn generate_request_rejects_reserved_kv_cache_report_mode() {
+    let via_vllm_xargs: GenerateRequest = serde_json::from_value(json!({
+        "token_ids": [1, 2],
+        "sampling_params": {
+            "max_tokens": 4,
+            "vllm_xargs": {"kv_cache_report_mode": "full"}
+        }
+    }))
+    .expect("deserialize");
+    let err = via_vllm_xargs.validate().unwrap_err();
+    assert!(
+        err.contains("sampling_params.vllm_xargs.kv_cache_report_mode is not supported"),
+        "{err}"
+    );
+
+    let via_extra_args: GenerateRequest = serde_json::from_value(json!({
+        "token_ids": [1, 2],
+        "sampling_params": {
+            "max_tokens": 4,
+            "extra_args": {"kv_cache_report_mode": "full", "other": 1}
+        }
+    }))
+    .expect("deserialize");
+    let err = via_extra_args.validate().unwrap_err();
+    assert!(
+        err.contains("sampling_params.extra_args.kv_cache_report_mode is not supported"),
+        "{err}"
+    );
+
+    let allowed: GenerateRequest = serde_json::from_value(json!({
+        "token_ids": [1, 2],
+        "sampling_params": {
+            "max_tokens": 4,
+            "vllm_xargs": {"custom_flag": true},
+            "extra_args": {"other": 1}
+        }
+    }))
+    .expect("deserialize");
+    allowed.validate().expect("non-reserved xargs should pass");
+}

@@ -300,6 +300,7 @@ class TestVllmXargs:
             {
                 "kv_transfer_params": {"do_remote_prefill": True},
                 "ec_transfer_params": {"x": 1},
+                "kv_cache_report_mode": "full",
                 "keep": 1,
             }
         )

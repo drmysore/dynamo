@@ -141,6 +141,44 @@ def test_tito_adapter_preserves_kv_transfer_params_in_sampling_extra_args():
     }
 
 
+def test_tito_adapter_strips_kv_cache_report_mode_from_sampling_extra_args():
+    from dynamo.vllm.engine_generate import adapt_engine_generate_request
+
+    request = _request(
+        sampling_params={
+            "max_tokens": 5,
+            "extra_args": {"kv_cache_report_mode": "full", "existing": "value"},
+        },
+    )
+    adapted = adapt_engine_generate_request(
+        request,
+        enable_multimodal=False,
+        decode_capable=True,
+        vllm_config=_vllm_config(),
+        default_sampling_params={},
+    )
+
+    assert adapted is not None
+    assert adapted.sampling_params.extra_args == {"existing": "value"}
+
+    only_reserved = _request(
+        sampling_params={
+            "max_tokens": 5,
+            "extra_args": {"kv_cache_report_mode": "full"},
+        },
+    )
+    adapted_only = adapt_engine_generate_request(
+        only_reserved,
+        enable_multimodal=False,
+        decode_capable=True,
+        vllm_config=_vllm_config(),
+        default_sampling_params={},
+    )
+
+    assert adapted_only is not None
+    assert adapted_only.sampling_params.extra_args is None
+
+
 @pytest.mark.parametrize("prompt_start", [True, 1.0, -1])
 def test_tito_adapter_rejects_invalid_routed_experts_prompt_start(prompt_start):
     from dynamo.vllm.engine_generate import adapt_engine_generate_request

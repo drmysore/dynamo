@@ -211,6 +211,29 @@ impl GenerateRequest {
             }
         }
 
+        if let Some(vllm_xargs) = &self.sampling_params.vllm_xargs
+            && let Some(reserved) = validate::RESERVED_VLLM_XARGS_KEYS
+                .iter()
+                .find(|key| vllm_xargs.contains_key(**key))
+        {
+            return Err(format!(
+                "sampling_params.vllm_xargs.{reserved} is not supported."
+            ));
+        }
+
+        if let Some(extra_args) = self
+            .sampling_params
+            .raw
+            .as_object()
+            .and_then(|object| object.get("extra_args"))
+            .and_then(Value::as_object)
+            && extra_args.contains_key("kv_cache_report_mode")
+        {
+            return Err(
+                "sampling_params.extra_args.kv_cache_report_mode is not supported.".to_string(),
+            );
+        }
+
         Ok(())
     }
 }

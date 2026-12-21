@@ -196,10 +196,15 @@ def _discard_orphan_result(fut: "asyncio.Future[dict]") -> None:
 
 
 _KV_TRANSFER_PARAMS_EXTRA_ARGS_KEY: Final = "kv_transfer_params"
-# vLLM fills these extra_args keys from dedicated request fields; never from
-# client-supplied `vllm_xargs`.
+# vLLM fills transfer keys from dedicated request fields, and Dynamo's
+# ref-counted KV event dedup filter requires incremental reporting (so clients
+# may not request full-mode reporting via `kv_cache_report_mode`, #19707).
 _RESERVED_VLLM_XARGS_KEYS: Final = frozenset(
-    {_KV_TRANSFER_PARAMS_EXTRA_ARGS_KEY, "ec_transfer_params"}
+    {
+        _KV_TRANSFER_PARAMS_EXTRA_ARGS_KEY,
+        "ec_transfer_params",
+        "kv_cache_report_mode",
+    }
 )
 _DISTRIBUTED_WEIGHT_UPDATE_RESERVED_KEYS: Final = frozenset(
     {

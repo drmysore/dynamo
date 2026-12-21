@@ -283,6 +283,20 @@ def adapt_engine_generate_request(
         except HttpError as exc:
             raise ValueError(str(exc)) from exc
 
+    # Dynamo's ref-counted KV event dedup filter requires incremental reporting;
+    # strip client-supplied `kv_cache_report_mode` so TITO requests cannot
+    # trigger full-mode re-announcements (#19707).
+    if (
+        isinstance(sampling_params.extra_args, dict)
+        and "kv_cache_report_mode" in sampling_params.extra_args
+    ):
+        filtered_extra_args = {
+            key: value
+            for key, value in sampling_params.extra_args.items()
+            if key != "kv_cache_report_mode"
+        }
+        sampling_params.extra_args = filtered_extra_args or None
+
     if native_request.kv_transfer_params is not None:
         sampling_params.extra_args = {
             **(sampling_params.extra_args or {}),
